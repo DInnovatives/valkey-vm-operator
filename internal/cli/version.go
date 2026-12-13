@@ -3,15 +3,18 @@ package cli
 import (
 	"fmt"
 	"io"
+	"runtime/debug"
 )
-
-// version is raised by hand for each release.
-const version = "v0.1.0"
 
 // VersionCmd prints the version.
 type VersionCmd struct{}
 
-func runVersion(out io.Writer) int {
+// run prints the git tag that the program was built from. Go puts it there.
+func (*VersionCmd) run(out io.Writer) int {
+	version := "(unknown)"
+	if info, ok := debug.ReadBuildInfo(); ok && info.Main.Version != "" {
+		version = info.Main.Version
+	}
 	fmt.Fprintln(out, "valkey-vm", version)
 	return exitOK
 }

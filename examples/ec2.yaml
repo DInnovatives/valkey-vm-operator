@@ -1,0 +1,27 @@
+# A cache on EC2: 3 shards x 2 machines = 6 machines, in one zone.
+# Every field is shown.
+apiVersion: valkey-vm/v1alpha1
+kind: ValkeyCluster
+metadata:
+  name: carts                      # Can't be changed later. Small letters, digits and "-", 32 at most.
+  labels: {team: payments}         # Optional. Extra tags on every machine, for example for cost reports.
+spec:
+  shards: 3                        # With multiZone false: 3 to 16. With multiZone true: 3, or 5 to 16.
+  replicasPerShard: 1              # No default. A shard has one machine more than this. One zone: 1 to 5. Three zones: 1 or 2.
+  version: "9.2.2"                 # The Valkey version.
+  maxmemoryPercent: 60             # Optional. Valkey's share of the memory, 10 to 80. Default 60.
+  config:                          # Optional. Any Valkey setting, except the few that the tool sets itself.
+    maxmemory-policy: volatile-lru # Default volatile-lru: when the memory is full, keys with an expiry time are deleted.
+    min-replicas-to-write: "0"     # Default "0": a primary takes writes even with no replica.
+    cluster-require-full-coverage: "no"   # Default "no": the other shards go on serving while one is down.
+    timeout: "300"
+  ec2:                             # Where the machines run. Valkey runs in a Docker container on each one.
+    region: ap-south-1
+    env: lab
+    instanceType: r7g.large
+    ami: ami-0123456789abcdef0     # Your own ARM machine image, with Docker on it.
+    imageRepository: 123456789012.dkr.ecr.ap-south-1.amazonaws.com/valkey   # Your ECR copy of the official Valkey image. No tag.
+    multiZone: false               # No default. false: one subnet. true: three subnets in three different zones.
+    subnets: [subnet-0aaa]
+    securityGroups: [sg-0data]
+    instanceProfile: valkey-vm-lab-machine

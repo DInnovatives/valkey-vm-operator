@@ -10,15 +10,15 @@ import (
 	"github.com/alexflint/go-arg"
 )
 
-// Exit codes.
 const (
 	exitOK         = 0
 	exitUnexpected = 1
-	exitUsage      = 2
+	exitUsage      = 2 // a bad command line or a bad cluster file
 )
 
 // Args is the command line.
 type Args struct {
+	Check   *CheckCmd   `arg:"subcommand:check" help:"check a cluster file"`
 	Version *VersionCmd `arg:"subcommand:version" help:"print the version"`
 }
 
@@ -33,10 +33,7 @@ func Run(argv []string, out, errOut io.Writer) int {
 	err = p.Parse(argv)
 	switch {
 	case errors.Is(err, arg.ErrHelp):
-		if err := p.WriteHelpForSubcommand(out, p.SubcommandNames()...); err != nil {
-			fmt.Fprintln(errOut, "valkey-vm:", err)
-			return exitUnexpected
-		}
+		p.WriteHelp(out)
 		return exitOK
 	case err != nil:
 		p.WriteUsage(errOut)
@@ -44,8 +41,10 @@ func Run(argv []string, out, errOut io.Writer) int {
 		return exitUsage
 	}
 	switch {
+	case args.Check != nil:
+		return args.Check.run(out, errOut)
 	case args.Version != nil:
-		return runVersion(out)
+		return args.Version.run(out)
 	default:
 		p.WriteHelp(errOut)
 		return exitUsage
