@@ -1,0 +1,387 @@
+/*
+   Copyright 2025 Valkey Contributors.
+
+   Licensed under the Apache License, Version 2.0 (the "License");
+   you may not use this file except in compliance with the License.
+   You may obtain a copy of the License at
+
+http://www.apache.org/licenses/LICENSE-2.0
+
+   Unless required by applicable law or agreed to in writing, software
+   distributed under the License is distributed on an "AS IS" BASIS,
+   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+   See the License for the specific language governing permissions and
+   limitations under the License.
+*/
+
+package valkey
+
+import (
+	"math"
+	"strconv"
+	"strings"
+	"sync"
+)
+
+// clusterNodesMinFields is the number of fields every CLUSTER NODES line has
+// before the optional slot fields:
+//
+//	<id> <ip:port@cport[,hostname]> <flags> <primary> <ping-sent> <pong-recv> <config-epoch> <link-state>
+//
+// Slot fields, when present, start at index clusterNodesMinFields.
+const clusterNodesMinFields = 8
+
+// clusterNodesPreallocMax caps the entries reserved up front, so a malicious
+// reply cannot force a large allocation.
+const clusterNodesPreallocMax = 4096
+
+// SlotMigration is one in-flight slot handoff from a CLUSTER NODES line.
+// Peer is the other end of the handoff: the node the slot is moving to for a
+// migrating marker, and the node it is coming from for an importing marker.
+type SlotMigration struct {
+	Slot int
+	Peer string
+}
+
+// ClusterNode is one parsed line of CLUSTER NODES output.
+//
+// Slots holds only the ranges this node owns. Migrating and Importing hold the
+// in-flight markers ("[5461->-<id>]" and "[5461-<-<id>]") that share the same
+// trailing fields on the wire. Keeping them apart matters because a node can
+// carry a marker while owning no slots at all, and the two cases mean different
+// things to a caller deciding whether a node participates in the slot map.
+//
+// Fields are limited to what callers need, for a minimal memory footprint.
+type ClusterNode struct {
+	Id    string
+	Host  string // bare host from the endpoint field, unbracketed for IPv6
+	Flags NodeFlags
+	// PingSent is when the viewer sent the ping this node has not answered
+	// yet, in Unix seconds, or 0 when none is pending. Seconds fit beside
+	// Flags without growing the struct.
+	PingSent  uint32
+	PrimaryId string // "-" on a primary line, the primary's ID on a replica
+	Slots     []SlotsRange
+	Migrating []SlotMigration
+	Importing []SlotMigration
+}
+
+// NodeFlags is the set of flags on a CLUSTER NODES line.
+type NodeFlags uint16
+
+const (
+	FlagMyself NodeFlags = 1 << iota
+	FlagMaster
+	FlagSlave
+	FlagPFail
+	FlagFail
+	FlagHandshake
+	FlagNoAddr
+	FlagNoFailover
+	FlagNoFlags
+)
+
+// Has reports whether f has any of the given flags.
+func (f NodeFlags) Has(flags NodeFlags) bool {
+	return f&flags != 0
+}
+
+// String returns the flag names as CLUSTER NODES writes them, e.g. "myself,master".
+func (f NodeFlags) String() string {
+	var b strings.Builder
+	for _, nf := range nodeFlagNames {
+		if f.Has(nf.flag) {
+			if b.Len() > 0 {
+				b.WriteByte(',')
+			}
+			b.WriteString(nf.name)
+		}
+	}
+	return b.String()
+}
+
+// Keep Valkey's order so String writes names in correct order.
+var nodeFlagNames = [...]struct {
+	flag NodeFlags
+	name string
+}{
+	{FlagMyself, "myself"},
+	{FlagMaster, "master"},
+	{FlagSlave, "slave"},
+	{FlagPFail, "fail?"},
+	{FlagFail, "fail"},
+	{FlagHandshake, "handshake"},
+	{FlagNoAddr, "noaddr"},
+	{FlagNoFailover, "nofailover"},
+	{FlagNoFlags, "noflags"},
+}
+
+// flagNamed returns the flag with the given wire name, or 0 for a name Valkey
+// does not write.
+func flagNamed(name string) NodeFlags {
+	for _, f := range nodeFlagNames {
+		if f.name == name {
+			return f.flag
+		}
+	}
+	return 0
+}
+
+// parseNodeFlags reads the comma-separated flags field. A name outside the set
+// above is dropped; no caller reads one.
+func parseNodeFlags(s string) NodeFlags {
+	var flags NodeFlags
+	for s != "" {
+		var name string
+		name, s, _ = strings.Cut(s, ",")
+		flags |= flagNamed(name)
+	}
+	return flags
+}
+
+// HasFlag reports whether the node has any of the given flags.
+func (c *ClusterNode) HasFlag(flags NodeFlags) bool {
+	return c.Flags.Has(flags)
+}
+
+// IsMyself reports whether this line describes the node that produced the
+// output.
+func (c *ClusterNode) IsMyself() bool {
+	return c.HasFlag(FlagMyself)
+}
+
+// IsPrimary reports whether this line describes a primary.
+func (c *ClusterNode) IsPrimary() bool {
+	return c.HasFlag(FlagMaster)
+}
+
+// IsFailing reports whether the viewer considers this node down. "fail?"
+// (pfail) counts: promoting pfail to fail needs gossip between a majority of
+// primaries, so an entry can stay at fail? indefinitely once that majority is
+// gone.
+func (c *ClusterNode) IsFailing() bool {
+	return c.HasFlag(FlagFail) || c.HasFlag(FlagPFail)
+}
+
+// HasNoAddress reports whether the viewer knows this node's ID but has no
+// address for it.
+func (c *ClusterNode) HasNoAddress() bool {
+	return c.HasFlag(FlagNoAddr)
+}
+
+// IsAutomaticFailoverDisabled reports whether the node carries the nofailover
+// flag, set for example by cluster-replica-no-failover. Such a replica does not
+// promote itself, but still accepts CLUSTER FAILOVER TAKEOVER.
+func (c *ClusterNode) IsAutomaticFailoverDisabled() bool {
+	return c.HasFlag(FlagNoFailover)
+}
+
+// HasSlotAssignment reports whether the line carries any slot field, either an
+// owned range or an in-flight migration marker. A primary with no slot field at
+// all has not joined the slot map yet, whereas one holding only a marker is
+// mid-reshard and is already part of it.
+func (c *ClusterNode) HasSlotAssignment() bool {
+	return len(c.Slots) > 0 || len(c.Migrating) > 0 || len(c.Importing) > 0
+}
+
+// FindMyself returns the entry flagged "myself", or nil when none carries it.
+func FindMyself(nodes []ClusterNode) *ClusterNode {
+	for i := range nodes {
+		if nodes[i].IsMyself() {
+			return &nodes[i]
+		}
+	}
+	return nil
+}
+
+// ParseClusterNodesMyself returns the entry flagged "myself" in CLUSTER NODES
+// output, or nil when none carries it. Only lines containing "myself" are
+// parsed, so a caller that needs the viewer alone does not pay for the table.
+// A RESP3 verbatim-string "txt:" prefix is stripped.
+func ParseClusterNodesMyself(raw string) *ClusterNode {
+	for line := range strings.SplitSeq(strings.TrimPrefix(raw, "txt:"), "\n") {
+		if !strings.Contains(line, "myself") {
+			continue
+		}
+		// The substring can also sit in an id or hostname; the flag decides.
+		if node, ok := parseClusterNodesLine(line, nil); ok && node.IsMyself() {
+			return &node
+		}
+	}
+	return nil
+}
+
+// ParseClusterNodes parses CLUSTER NODES output into one entry per node.
+// Lines with fewer than clusterNodesMinFields fields are skipped, which covers
+// the trailing empty line and any partial output. A RESP3 verbatim-string
+// "txt:" prefix is stripped.
+func ParseClusterNodes(raw string) []ClusterNode {
+	return parseClusterNodes(raw, nil)
+}
+
+// parseClusterNodes is ParseClusterNodes with the node ids, hosts, primary ids
+// and migration peers taken from strs, or copied when strs is nil.
+func parseClusterNodes(raw string, strs *stringTable) []ClusterNode {
+	raw = strings.TrimPrefix(raw, "txt:")
+	// One entry per line at most. Growing the slice by append would allocate
+	// about twice the final size on every one of the scrape's node tables. A
+	// table beyond the cap still parses; the slice grows by append past it.
+	nodes := make([]ClusterNode, 0, min(strings.Count(raw, "\n")+1, clusterNodesPreallocMax))
+	for line := range strings.SplitSeq(raw, "\n") {
+		if node, ok := parseClusterNodesLine(line, strs); ok {
+			nodes = append(nodes, node)
+		}
+	}
+	return nodes
+}
+
+// parseClusterNodesLine parses a single CLUSTER NODES line. The bool is false
+// when the line is too short to describe a node.
+func parseClusterNodesLine(line string, strs *stringTable) (ClusterNode, bool) {
+	// The leading fields are read in place; the slot fields that follow are
+	// handled one at a time, so no slice of fields is built.
+	var head [clusterNodesMinFields]string
+	rest := line
+	for i := range head {
+		head[i], rest = nextField(rest)
+		if head[i] == "" {
+			return ClusterNode{}, false
+		}
+	}
+
+	node := ClusterNode{
+		Id:        shared(head[0], strs),
+		Host:      shared(hostFromClusterNodesEndpoint(head[1]), strs),
+		Flags:     parseNodeFlags(head[2]),
+		PrimaryId: shared(head[3], strs),
+		PingSent:  unixSeconds(head[4]),
+	}
+
+	// Owned ranges and migration markers are interleaved in the same trailing
+	// fields. A range that does not parse drops the owned ranges of the line
+	// and keeps the markers. A "[" field that is not a well-formed marker is
+	// skipped.
+	ranges := []SlotsRange{}
+	rangesOK := true
+	for {
+		var field string
+		field, rest = nextField(rest)
+		if field == "" {
+			break
+		}
+		migration, direction, ok := parseSlotMigration(field, strs)
+		switch {
+		case !ok:
+			if !rangesOK || strings.HasPrefix(field, "[") {
+				continue
+			}
+			r, err := parseSlotsRange(field)
+			if err != nil {
+				rangesOK = false
+				continue
+			}
+			ranges = append(ranges, r)
+		case direction == slotMigrating:
+			node.Migrating = append(node.Migrating, migration)
+		default:
+			node.Importing = append(node.Importing, migration)
+		}
+	}
+	if rangesOK {
+		node.Slots = ranges
+	}
+
+	return node, true
+}
+
+// nextField returns the first field of s, which is delimited by ASCII
+// whitespace, and the text after it. The field is empty when s has none left.
+func nextField(s string) (field, rest string) {
+	start := 0
+	for start < len(s) && isASCIISpace(s[start]) {
+		start++
+	}
+	end := start
+	for end < len(s) && !isASCIISpace(s[end]) {
+		end++
+	}
+	return s[start:end], s[end:]
+}
+
+func isASCIISpace(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f'
+}
+
+// unixSeconds converts a millisecond Unix time from CLUSTER NODES to whole
+// seconds, or 0 when it does not parse.
+func unixSeconds(ms string) uint32 {
+	v, err := strconv.ParseUint(ms, 10, 64)
+	if err != nil {
+		return 0
+	}
+	return uint32(min(v/1000, math.MaxUint32))
+}
+
+type slotMigrationDirection int
+
+const (
+	slotMigrating slotMigrationDirection = iota
+	slotImporting
+)
+
+// parseSlotMigration parses an in-flight slot marker: "[5461->-<id>]" for a
+// slot leaving this node and "[5461-<-<id>]" for one arriving. The bool is
+// false for any field that is not a well-formed marker, including a plain slot
+// range.
+func parseSlotMigration(field string, strs *stringTable) (SlotMigration, slotMigrationDirection, bool) {
+	if !strings.HasPrefix(field, "[") || !strings.HasSuffix(field, "]") {
+		return SlotMigration{}, slotMigrating, false
+	}
+	body := field[1 : len(field)-1]
+
+	direction := slotMigrating
+	slotPart, peer, found := strings.Cut(body, "->-")
+	if !found {
+		direction = slotImporting
+		slotPart, peer, found = strings.Cut(body, "-<-")
+		if !found {
+			return SlotMigration{}, slotMigrating, false
+		}
+	}
+
+	slot, err := strconv.Atoi(slotPart)
+	if err != nil || peer == "" {
+		return SlotMigration{}, slotMigrating, false
+	}
+	return SlotMigration{Slot: slot, Peer: shared(peer, strs)}, direction, true
+}
+
+// shared returns s as a copy that is not part of the reply it was cut from,
+// since cutting it from the reply would keep each reply alive. With strs,
+// equal values share its copy. Without it each value gets its own copy, which
+// suits a single line or table parsed outside a scrape.
+func shared(s string, strs *stringTable) string {
+	if strs == nil {
+		return strings.Clone(s)
+	}
+	return strs.intern(s)
+}
+
+// stringTable holds one copy of each node id, host, primary id and migration
+// peer a scrape parses. Every scraped node parses a table that lists all the
+// nodes, so the same values repeat in each of them; with one copy per scrape,
+// N tables of N entries keep N strings instead of N*N. It is safe for the
+// scrape's parallel parses, and it lives only as long as the scrape.
+type stringTable struct {
+	m sync.Map // string -> string
+}
+
+func (t *stringTable) intern(s string) string {
+	if v, ok := t.m.Load(s); ok {
+		return v.(string)
+	}
+	// One conversion to any, used as both key and value.
+	c := any(strings.Clone(s))
+	v, _ := t.m.LoadOrStore(c, c)
+	return v.(string)
+}

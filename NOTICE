@@ -2,3 +2,9 @@ valkey-vm-operator
 Copyright 2026 The valkey-vm-operator authors
 
 Licensed under the Apache License, Version 2.0. See the file LICENSE.
+
+This product includes code from valkey-operator
+(https://github.com/valkey-io/valkey-operator),
+Copyright 2025-2026 Valkey Contributors, licensed under the Apache License,
+Version 2.0. The files, the commit and the changes are listed in
+internal/valkey/UPSTREAM.md.
