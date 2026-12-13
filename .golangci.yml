@@ -1,0 +1,48 @@
+# Which package may import what. The rules keep the dangerous calls in the one
+# package that checks them first, so a broken rule is a safety bug and not a
+# matter of style.
+version: "2"
+linters:
+  default: none
+  enable: [depguard]
+  settings:
+    depguard:
+      rules:
+        # A package may import only what its rule allows. A new package needs a
+        # rule of its own and a line in "no-rule-yet" below.
+        spec:
+          list-mode: strict
+          files: ["**/internal/spec/*.go", "!$test"]
+          allow:
+            - $gostd
+            - github.com/go-playground/validator/v10
+            - go.yaml.in/yaml/v3
+        valkey:
+          list-mode: strict
+          files: ["**/internal/valkey/*.go", "!$test"]
+          allow:
+            - $gostd
+            - github.com/Masterminds/semver/v3
+            - github.com/go-logr/logr
+            - github.com/valkey-io/valkey-go
+            - golang.org/x/sync
+        cli:
+          list-mode: strict
+          files: ["**/internal/cli/*.go", "!$test"]
+          allow:
+            - $gostd
+            - github.com/DInnovatives/valkey-vm-operator/internal/spec$
+            - github.com/alexflint/go-arg
+        no-rule-yet:
+          list-mode: strict
+          files:
+            - "**/internal/**"
+            - "!**/internal/spec/*.go"
+            - "!**/internal/valkey/*.go"
+            - "!**/internal/cli/*.go"
+          deny:
+            - pkg: $gostd
+              desc: this package has no import rule yet, add one to .golangci.yml
+issues:
+  max-issues-per-linter: 0
+  max-same-issues: 0
